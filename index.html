@@ -8,6 +8,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"/>
 <meta name="theme-color" content="#1a5276"/>
 <title>BoatRun Live</title>
+<link rel="icon" type="image/png" href="icons/icon-192.png">
 <link href="https://fonts.googleapis.com/css2?family=Roboto+Condensed:wght@300;400;700&family=Roboto:wght@400;700&display=swap" rel="stylesheet"/>
 <link href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" rel="stylesheet"/>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
@@ -179,6 +180,31 @@ const fmt = s => {
     s = Math.max(0, Math.round(s));
     return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
 };
+const haversineM = (a, b) => {
+    const R = 6371000, r = Math.PI / 180,
+        dLat = (b.lat - a.lat) * r,
+        dLon = (b.lon - a.lon) * r,
+        x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLon / 2) ** 2;
+    return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
+};
+const bearingBetween = (a, b) => {
+    const r = Math.PI / 180;
+    const φ1 = a.lat * r, φ2 = b.lat * r, Δλ = (b.lon - a.lon) * r;
+    return (Math.atan2(
+        Math.sin(Δλ) * Math.cos(φ2),
+        Math.cos(φ1) * Math.sin(φ2) - Math.sin(φ1) * Math.cos(φ2) * Math.cos(Δλ)
+    ) * 180 / Math.PI + 360) % 360;
+};
+/* Projects a point forward along a bearing by a distance in metres - the
+   inverse of bearingBetween, used to dead-reckon a boat's position between
+   GPS fixes. */
+const destinationPoint = (a, bearingDeg, distM) => {
+    const R = 6371000, r = Math.PI / 180;
+    const brng = bearingDeg * r, φ1 = a.lat * r, λ1 = a.lon * r, δ = distM / R;
+    const φ2 = Math.asin(Math.sin(φ1) * Math.cos(δ) + Math.cos(φ1) * Math.sin(δ) * Math.cos(brng));
+    const λ2 = λ1 + Math.atan2(Math.sin(brng) * Math.sin(δ) * Math.cos(φ1), Math.cos(δ) - Math.sin(φ1) * Math.sin(φ2));
+    return { lat: φ2 / r, lon: λ2 / r };
+};
 
 // ── Map setup ─────────────────────────────────────────────────────────────
 const _map = L.map('map', { zoomControl: true, attributionControl: false });
@@ -189,6 +215,14 @@ let _markers  = {};   // deviceId → L.CircleMarker
 let _colorMap = {};   // deviceId → color string
 let _colorIdx = 0;
 let _positionedIds = new Set();
+/* Dead reckoning between GPS fixes: _prevFix holds the last raw ping for
+   each rower so a heading can be worked out from the ping before that;
+   _motion holds the resulting heading + pace-derived speed, anchored at the
+   most recent raw fix, which mapTick() projects forward every frame. Capped
+   at MAP_EXTRAP_MAX_S so a boat that drops off the network coasts to a stop
+   on screen instead of sailing on regardless. */
+let _prevFix = {}, _motion = {}, _mapRaf = null;
+const MAP_EXTRAP_MAX_S = 15;
 
 function colorFor(id) {
     if (!_colorMap[id]) {
@@ -236,6 +270,39 @@ function bumpScale(dir) {
     applyTileScale();
 }
 
+/* Refreshes the heading/speed estimate for one rower whenever a genuinely
+   new GPS fix comes in. A near-zero move (parked, or GPS jitter) keeps the
+   last good heading rather than swinging the boat on the spot. */
+function _updateMotion(id, r) {
+    if (!r.t) return;
+    const prev = _prevFix[id];
+    if (prev && prev.t === r.t) { if (_motion[id]) _motion[id].spd = r.pace > 0 ? 500 / r.pace : 0; return; }
+    const here = { lat: r.lat, lon: r.lon };
+    let brg = _motion[id] ? _motion[id].brg : null;
+    if (prev && haversineM(prev, here) > 2) brg = bearingBetween(prev, here);
+    _motion[id] = { lat: r.lat, lon: r.lon, t: r.t, brg: brg, spd: r.pace > 0 ? 500 / r.pace : 0 };
+    _prevFix[id] = { lat: r.lat, lon: r.lon, t: r.t };
+}
+/* Runs every frame while the map is on screen and somebody is moving,
+   nudging each marker on along its last known heading. Stops itself the
+   moment there is nothing left to animate. */
+function mapTick() {
+    _mapRaf = null;
+    if (document.hidden) return;
+    const now = Date.now();
+    let any = false;
+    Object.keys(_markers).forEach(id => {
+        const mo = _motion[id]; const r = _rowers[id];
+        if (!mo || !r || !r.live || !(mo.spd > 0) || mo.brg == null) return;
+        const age = Math.min(MAP_EXTRAP_MAX_S, Math.max(0, (now - mo.t) / 1000));
+        if (age <= 0) return;
+        any = true;
+        const dest = destinationPoint({ lat: mo.lat, lon: mo.lon }, mo.brg, mo.spd * age);
+        _markers[id].setLatLng([dest.lat, dest.lon]);
+    });
+    if (any) _mapRaf = requestAnimationFrame(mapTick);
+}
+function startMapTick() { if (!_mapRaf) _mapRaf = requestAnimationFrame(mapTick); }
 function updateMap(rowers) {
     const ids = Object.keys(rowers);
 
@@ -244,6 +311,8 @@ function updateMap(rowers) {
             _map.removeLayer(_markers[id]);
             delete _markers[id];
             _positionedIds.delete(id);
+            delete _motion[id];
+            delete _prevFix[id];
         }
     });
 
@@ -252,6 +321,7 @@ function updateMap(rowers) {
     ids.forEach(id => {
         const r = rowers[id] || {};
         if (!r.lat || !r.lon) return;
+        _updateMotion(id, r);
         const ll   = [r.lat, r.lon];
         const col  = colorFor(id);
         const name = r.name || 'Rower';
@@ -279,6 +349,7 @@ function updateMap(rowers) {
             try { _map.fitBounds(L.latLngBounds(validPos), { padding: [44, 44], maxZoom: 17 }); } catch {}
         }
     }
+    startMapTick();
 }
 
 // ── Rower strip ───────────────────────────────────────────────────────────
