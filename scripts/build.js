@@ -3,7 +3,8 @@ const path = require('path');
 const JavaScriptObfuscator = require('javascript-obfuscator');
 
 const OUT_DIR = 'dist';
-const SKIP = new Set(['.git', '.github', 'node_modules', 'dist', 'scripts', 'package.json', 'package-lock.json']);
+/* 6 Dec: CLAUDE.md and .claude are instructions for Claude - never published on the website */
+const SKIP = new Set(['.git', '.github', 'node_modules', 'dist', 'scripts', 'package.json', 'package-lock.json', 'CLAUDE.md', 'CLAUDE.local.md', '.claude']);
 
 const OBF_OPTIONS = {
   compact: true,
