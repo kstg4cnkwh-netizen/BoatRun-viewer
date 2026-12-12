@@ -335,9 +335,10 @@ function updateMap(rowers) {
                 radius: 9, color: '#fff', weight: 2.5,
                 fillColor: col, fillOpacity: 1
             }).addTo(_map);
+            m.on('click', () => watchRower(id));   /* 12 Dec: tap a boat on the map for pace and rate too */
             m.bindTooltip(name, {
                 permanent: true, direction: 'top',
-                offset: [0, -12], className: 'rower-label'
+                offset: [0, -12], className: 'rower-label', interactive: true
             });
             _markers[id] = m;
         }
@@ -383,7 +384,7 @@ function renderStrip(rowers) {
               `<div class="rc-metric"><div class="rc-val">${!posOnly && r.rate != null ? r.rate : '--'}</div><div class="rc-lbl">SPM</div></div>` +
               `<div class="rc-metric"><div class="rc-val">${!posOnly && r.pace > 0 ? fmt(r.pace) : '--:--'}</div><div class="rc-lbl">/500</div></div>` +
             `</div>` +
-            `<div class="rc-watch" data-wid="${id}">${watchLabel(wLeft, r)}</div>` +
+            `<div class="rc-watch${wLeft > 0 ? ' on' : ''}" data-wid="${id}">${watchLabel(wLeft, r)}</div>` +
             `<div class="rc-age">${age != null ? age + 's ago' : 'no data'}</div>` +
         `</div>`;
     }).join('');
@@ -679,6 +680,8 @@ function watchRower(id) {
     updateWatchLabels();
 }
 function updateWatchLabels() {
+    /* 12 Dec: the map label says LIVE while a boat is being watched */
+    Object.keys(_markers).forEach(id => { const m = _markers[id], r = _rowers[id] || {}, on = watchLeft(id) > 0, txt = (r.name || 'Rower') + (on ? ' \u00b7 LIVE' : ''); try { if (m._wTxt !== txt) { m._wTxt = txt; m.setTooltipContent(txt); } } catch (e) {} });
     document.querySelectorAll('.rc-watch[data-wid]').forEach(el => { const id = el.dataset.wid; el.textContent = watchLabel(watchLeft(id), _rowers[id]); el.classList.toggle('on', watchLeft(id) > 0); });
 }
 setInterval(updateWatchLabels, 1000);
