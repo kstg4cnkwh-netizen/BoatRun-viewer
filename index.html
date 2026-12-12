@@ -90,6 +90,9 @@ body{height:100dvh;width:100%;font-family:'Roboto',sans-serif;background:#efefef
         color:#1a5276;line-height:1.05;}
 .rc-lbl{font-size:calc(9px*var(--ts));color:#aaa;letter-spacing:.08em;margin-top:1px;}
 .rc-age{font-size:8px;color:#ccc;margin-top:auto;padding-top:4px;}
+.rc-watch{font-size:calc(11px*var(--ts));font-weight:800;color:#1565C0;margin-top:4px;letter-spacing:.02em;}   /* 12 Dec: tap for race data */
+.rc-watch.on{color:#C62828;}
+.rower-card[data-watch-id]{cursor:pointer;}
 .empty-strip{color:#bbb;font-size:12px;padding:20px 10px;display:flex;
              align-items:center;width:100%;justify-content:center;grid-column:1/-1;}
 
@@ -365,10 +368,11 @@ function renderStrip(rowers) {
     strip.innerHTML = ids.map((id, idx) => {
         const r     = rowers[id] || {};
         const age   = r.t ? Math.round((now - r.t) / 1000) : null;
-        const stale = age == null || age > 20;
+        const stale = age == null || age > (r.lo === 3 ? 130 : r.lo === 2 ? 40 : 20);   /* 12 Dec: slower sends are not stale until two are missed */
         const col   = colorFor(id);
+        const wLeft = watchLeft(id), posOnly = r.lo === 3;
         const sq    = id.indexOf('|') > 0 ? id.split('|')[0] : '';
-        return `<div class="rower-card${stale ? ' stale' : ''}" style="border-left-color:${col}">` +
+        return `<div class="rower-card${stale ? ' stale' : ''}" data-watch-id="${id}" style="border-left-color:${col}">` +
             `<div class="rc-move">` +
               `<button class="rc-move-up" data-move-id="${id}" ${idx === 0 ? 'disabled' : ''}>&#9650;</button>` +
               `<button class="rc-move-dn" data-move-id="${id}" ${idx === ids.length - 1 ? 'disabled' : ''}>&#9660;</button>` +
@@ -376,9 +380,10 @@ function renderStrip(rowers) {
             (multi && sq ? `<div class="rc-squad">${sq}</div>` : '') +
             `<div class="rc-name">${r.name || 'Rower'}</div>` +
             `<div class="rc-metrics">` +
-              `<div class="rc-metric"><div class="rc-val">${r.rate != null ? r.rate : '--'}</div><div class="rc-lbl">SPM</div></div>` +
-              `<div class="rc-metric"><div class="rc-val">${r.pace > 0 ? fmt(r.pace) : '--:--'}</div><div class="rc-lbl">/500</div></div>` +
+              `<div class="rc-metric"><div class="rc-val">${!posOnly && r.rate != null ? r.rate : '--'}</div><div class="rc-lbl">SPM</div></div>` +
+              `<div class="rc-metric"><div class="rc-val">${!posOnly && r.pace > 0 ? fmt(r.pace) : '--:--'}</div><div class="rc-lbl">/500</div></div>` +
             `</div>` +
+            `<div class="rc-watch" data-wid="${id}">${watchLabel(wLeft, r)}</div>` +
             `<div class="rc-age">${age != null ? age + 's ago' : 'no data'}</div>` +
         `</div>`;
     }).join('');
@@ -531,8 +536,8 @@ async function addSquad(code) {
     S.es.onopen  = () => { S.on = true;  setPill(); };
     S.es.onerror = () => { S.on = false; setPill(); };
 
-    _sendHb(code);
-    S.hbInt = setInterval(() => _sendHb(code), 25000);
+    /* 12 Dec: no coach heartbeat from the Viewer any more - phones took it for a coach and sent every 9 s.
+       Boats now send their position every 60 s; tap a boat for its pace and rate (see watchRower). */
     setPill();
     return true;
 }
@@ -655,7 +660,28 @@ document.getElementById('rower-strip').addEventListener('click', e => {
     if (up) { moveTile(up.dataset.moveId, -1); return; }
     const dn = e.target.closest('.rc-move-dn[data-move-id]');
     if (dn) { moveTile(dn.dataset.moveId, 1); return; }
+    const card = e.target.closest('.rower-card[data-watch-id]');
+    if (card) watchRower(card.dataset.watchId);
 });
+/* 12 Dec: tap a boat for race data. Its phone sends pace and rate (15 s average) every 15 s for the next 2 min. */
+const WATCH_MS = 120000;
+const _watch = {};   // "CODE|deviceId" -> time tapped
+function watchLeft(id) { const t = _watch[id]; return t ? Math.max(0, WATCH_MS - (Date.now() - t)) : 0; }
+function watchLabel(left, r) {
+    if (left > 0) { const s = Math.ceil(left / 1000); return 'LIVE ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') + ((r && r.lo === 3) ? ' \u00b7 waiting\u2026' : ''); }
+    return 'Tap for pace and rate';
+}
+function watchRower(id) {
+    if (!id || id.indexOf('|') < 0) return;
+    const code = id.split('|')[0], dev = id.slice(code.length + 1);
+    _watch[id] = Date.now();
+    if (dev.indexOf('demo') !== 0) { try { fetch(SQUAD_DB_URL + '/squads/' + code + '/commands/vw_' + dev + '.json', { method: 'PUT', body: JSON.stringify({ t: Date.now() }) }).catch(() => {}); } catch {} }
+    updateWatchLabels();
+}
+function updateWatchLabels() {
+    document.querySelectorAll('.rc-watch[data-wid]').forEach(el => { const id = el.dataset.wid; el.textContent = watchLabel(watchLeft(id), _rowers[id]); el.classList.toggle('on', watchLeft(id) > 0); });
+}
+setInterval(updateWatchLabels, 1000);
 
 // ── Draggable map / tiles divider ────────────────────────────────────────
 const MAP_H_KEY = 'boatrun_viewer_map_height';
