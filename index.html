@@ -226,6 +226,10 @@ let _positionedIds = new Set();
    on screen instead of sailing on regardless. */
 let _prevFix = {}, _motion = {}, _mapRaf = null;
 const MAP_EXTRAP_MAX_S = 15;
+/* 13 Dec: with the rower's trend speed + heading (vs/vh) a boat glides on for
+   up to 75 s, covering the 60 s position-only gap, and eases onto each new fix
+   over MAP_BLEND_MS instead of jumping. */
+const MAP_TREND_MAX_S = 75, MAP_BLEND_MS = 4000;
 
 function colorFor(id) {
     if (!_colorMap[id]) {
@@ -279,12 +283,28 @@ function bumpScale(dir) {
 function _updateMotion(id, r) {
     if (!r.t) return;
     const prev = _prevFix[id];
-    if (prev && prev.t === r.t) { if (_motion[id]) _motion[id].spd = r.pace > 0 ? 500 / r.pace : 0; return; }
+    const tv = r.vs != null && isFinite(+r.vs);   /* 13 Dec: trend sent by the rower's phone */
+    if (prev && prev.t === r.t) { if (_motion[id] && !tv) _motion[id].spd = r.pace > 0 ? 500 / r.pace : 0; return; }
     const here = { lat: r.lat, lon: r.lon };
     let brg = _motion[id] ? _motion[id].brg : null;
     if (prev && haversineM(prev, here) > 2) brg = bearingBetween(prev, here);
-    _motion[id] = { lat: r.lat, lon: r.lon, t: r.t, brg: brg, spd: r.pace > 0 ? 500 / r.pace : 0 };
+    if (tv && r.vh != null && isFinite(+r.vh)) brg = +r.vh;
+    const spd = tv ? +r.vs : (r.pace > 0 ? 500 / r.pace : 0);
+    /* 13 Dec: start from where the dot is on screen and ease onto the new fix */
+    let oLat = 0, oLon = 0; const m = _markers[id];
+    if (m && _motion[id]) { try { const ll = m.getLatLng(); if (haversineM({ lat: ll.lat, lon: ll.lng }, here) < 200) { oLat = ll.lat - r.lat; oLon = ll.lng - r.lon; } } catch {} }
+    _motion[id] = { lat: r.lat, lon: r.lon, t: r.t, brg: brg, spd: spd, cap: tv ? (r.lo === 3 ? MAP_TREND_MAX_S : 25) : MAP_EXTRAP_MAX_S, oLat: oLat, oLon: oLon, oT: Date.now() };
     _prevFix[id] = { lat: r.lat, lon: r.lon, t: r.t };
+}
+/* 13 Dec: where a boat's dot belongs right now - its last fix, carried on
+   along the trend, plus what is left of the ease from the old spot. */
+function _shownPos(id, r, now) {
+    const mo = _motion[id]; if (!mo) return null;
+    let p = { lat: mo.lat, lon: mo.lon };
+    if (r && r.live && mo.spd > 0 && mo.brg != null) { const age = Math.min(mo.cap || MAP_EXTRAP_MAX_S, Math.max(0, (now - mo.t) / 1000)); if (age > 0) p = destinationPoint(p, mo.brg, mo.spd * age); }
+    const f = Math.max(0, 1 - (now - (mo.oT || 0)) / MAP_BLEND_MS);
+    if (f > 0) p = { lat: p.lat + (mo.oLat || 0) * f, lon: p.lon + (mo.oLon || 0) * f };
+    return p;
 }
 /* Runs every frame while the map is on screen and somebody is moving,
    nudging each marker on along its last known heading. Stops itself the
@@ -296,12 +316,13 @@ function mapTick() {
     let any = false;
     Object.keys(_markers).forEach(id => {
         const mo = _motion[id]; const r = _rowers[id];
-        if (!mo || !r || !r.live || !(mo.spd > 0) || mo.brg == null) return;
-        const age = Math.min(MAP_EXTRAP_MAX_S, Math.max(0, (now - mo.t) / 1000));
-        if (age <= 0) return;
+        if (!mo || !r) return;
+        const moving = r.live && mo.spd > 0 && mo.brg != null && (now - mo.t) / 1000 < (mo.cap || MAP_EXTRAP_MAX_S);
+        const easing = now - (mo.oT || 0) < MAP_BLEND_MS && (mo.oLat || mo.oLon);
+        if (!moving && !easing) return;
         any = true;
-        const dest = destinationPoint({ lat: mo.lat, lon: mo.lon }, mo.brg, mo.spd * age);
-        _markers[id].setLatLng([dest.lat, dest.lon]);
+        const dest = _shownPos(id, r, now);
+        if (dest) _markers[id].setLatLng([dest.lat, dest.lon]);
     });
     if (any) _mapRaf = requestAnimationFrame(mapTick);
 }
@@ -329,7 +350,8 @@ function updateMap(rowers) {
         const col  = colorFor(id);
         const name = r.name || 'Rower';
         if (_markers[id]) {
-            _markers[id].setLatLng(ll);
+            const sp = _shownPos(id, r, Date.now());   /* 13 Dec: keep the glide, no snap back to the raw fix */
+            _markers[id].setLatLng(sp ? [sp.lat, sp.lon] : ll);
         } else {
             const m = L.circleMarker(ll, {
                 radius: 9, color: '#fff', weight: 2.5,
